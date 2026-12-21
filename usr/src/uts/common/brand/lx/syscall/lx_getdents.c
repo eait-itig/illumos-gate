@@ -113,7 +113,7 @@ struct lx_dirent_64 {
 
 static long
 lx_getdents_common(int fd, caddr_t uptr, size_t count,
-    unsigned int lx_size, int (*outcb)(caddr_t, caddr_t, int, boolean_t))
+    unsigned int lx_size, int (*outcb)(vnode_t *, caddr_t, caddr_t, int, boolean_t))
 {
 	vnode_t *vp;
 	boolean_t is_sysfs = B_FALSE;
@@ -195,11 +195,12 @@ lx_getdents_common(int fd, caddr_t uptr, size_t count,
 
 		(void) VOP_RWLOCK(vp, V_WRITELOCK_FALSE, NULL);
 		error = VOP_READDIR(vp, &auio, fp->f_cred, &at_eof, NULL, 0);
-		VOP_RWUNLOCK(vp, V_WRITELOCK_FALSE, NULL);
 		if (error != 0 || auio.uio_resid == sbufsz) {
+			VOP_RWUNLOCK(vp, V_WRITELOCK_FALSE, NULL);
 			break;
 		}
-		res = outcb(sbuf, lbuf, bufsz - auio.uio_resid, is_sysfs);
+		res = outcb(vp, sbuf, lbuf, bufsz - auio.uio_resid, is_sysfs);
+		VOP_RWUNLOCK(vp, V_WRITELOCK_FALSE, NULL);
 		VERIFY(res <= lbufsz);
 		if (res == 0) {
 			/* no records to copyout from this batch */
@@ -269,12 +270,37 @@ lx_get_sysfs_dtype(ino_t ino)
 }
 
 static int
-lx_getdents_format32(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
+lx_dtype_from_vnode(vnode_t *vp)
+{
+	switch (vp->v_type) {
+	case VREG:	return (LX_DT_REG);
+	case VDIR:	return (LX_DT_DIR);
+	case VBLK:	return (LX_DT_BLK);
+	case VCHR:	return (LX_DT_CHR);
+	case VLNK:	return (LX_DT_LNK);
+	case VFIFO:	return (LX_DT_FIFO);
+	case VSOCK:	return (LX_DT_SOCK);
+	default:	return (LX_DT_UNKNOWN);
+	}
+}
+
+/*
+ * Place a limit on the number of VOP_LOOKUPS we will do during a getdents
+ * (to fill out the d_type field).
+ */
+#define	LX_GETDENTS_MAX_LOOKUPS		1024
+
+static int
+lx_getdents_format32(vnode_t *vp, caddr_t sbuf, caddr_t lbuf, int len,
+    boolean_t is_sysfs)
 {
 	struct dirent *sd;
 	struct lx_dirent_32 *ld;
 	int namelen;
 	int size = 0;
+	uint rem_lkup = LX_GETDENTS_MAX_LOOKUPS;
+	vnode_t *kvp;
+	int rc;
 
 	while (len > 0) {
 		/* LINTED: alignment */
@@ -295,6 +321,14 @@ lx_getdents_format32(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
 
 		if (is_sysfs) {
 			LX_DTYPE(ld) = lx_get_sysfs_dtype(ld->d_ino);
+		} else if (rem_lkup > 0) {
+			rc = VOP_LOOKUP(vp, sd->d_name, &kvp, NULL, 0, NULL,
+			   CRED(), NULL, NULL, NULL);
+			if (rc == 0) {
+				LX_DTYPE(ld) = lx_dtype_from_vnode(kvp);
+				VN_RELE(kvp);
+			}
+			--rem_lkup;
 		}
 
 		len -= sd->d_reclen;
@@ -306,12 +340,16 @@ lx_getdents_format32(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
 }
 
 static int
-lx_getdents_format64(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
+lx_getdents_format64(vnode_t *vp, caddr_t sbuf, caddr_t lbuf, int len,
+    boolean_t is_sysfs)
 {
 	struct dirent *sd;
 	struct lx_dirent_64 *ld;
 	int namelen;
 	int size = 0;
+	uint rem_lkup = LX_GETDENTS_MAX_LOOKUPS;
+	vnode_t *kvp;
+	int rc;
 
 	while (len > 0) {
 		/* LINTED: alignment */
@@ -332,6 +370,14 @@ lx_getdents_format64(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
 
 		if (is_sysfs) {
 			LX_DTYPE(ld) = lx_get_sysfs_dtype(ld->d_ino);
+		} else if (rem_lkup > 0) {
+			rc = VOP_LOOKUP(vp, sd->d_name, &kvp, NULL, 0, NULL,
+			   CRED(), NULL, NULL, NULL);
+			if (rc == 0) {
+				LX_DTYPE(ld) = lx_dtype_from_vnode(kvp);
+				VN_RELE(kvp);
+			}
+			--rem_lkup;
 		}
 
 		len -= sd->d_reclen;
@@ -372,12 +418,16 @@ struct lx_dirent64 {
 	((offsetof(struct lx_dirent64, d_name) + (namelen))))
 
 static int
-lx_getdents64_format(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
+lx_getdents64_format(vnode_t *vp, caddr_t sbuf, caddr_t lbuf, int len,
+    boolean_t is_sysfs)
 {
 	struct dirent *sd;
 	struct lx_dirent64 *ld;
 	int namelen;
 	int size = 0;
+	uint rem_lkup = LX_GETDENTS_MAX_LOOKUPS;
+	vnode_t *kvp;
+	int rc;
 
 	while (len > 0) {
 		/* LINTED: alignment */
@@ -397,6 +447,14 @@ lx_getdents64_format(caddr_t sbuf, caddr_t lbuf, int len, boolean_t is_sysfs)
 
 		if (is_sysfs) {
 			ld->d_type = lx_get_sysfs_dtype(ld->d_ino);
+		} else if (rem_lkup > 0) {
+			rc = VOP_LOOKUP(vp, sd->d_name, &kvp, NULL, 0, NULL,
+			   CRED(), NULL, NULL, NULL);
+			if (rc == 0) {
+				ld->d_type = lx_dtype_from_vnode(kvp);
+				VN_RELE(kvp);
+			}
+			--rem_lkup;
 		}
 
 		len -= sd->d_reclen;
