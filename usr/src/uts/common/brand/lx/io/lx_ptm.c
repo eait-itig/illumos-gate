@@ -927,6 +927,24 @@ lx_ptm_write(dev_t dev, struct uio *uiop, cred_t *credp)
 	return (err);
 }
 
+static boolean_t
+lx_ptm_is_pts_only_ioctl(int cmd)
+{
+	switch (cmd) {
+	case TCSETAF:
+	case TCSETSF:
+	case TCSETA:
+	case TCSETAW:
+	case TCSETS:
+	case TCSETSW:
+	case TCGETA:
+	case TCGETS:
+		return (B_TRUE);
+	default:
+		return (B_FALSE);
+	}
+}
+
 static int
 lx_ptm_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp,
     int *rvalp)
@@ -1018,6 +1036,19 @@ lx_ptm_ioctl(dev_t dev, int cmd, intptr_t arg, int mode, cred_t *credp,
 	if (err == EINVAL && (cmd == TIOCSWINSZ || cmd == TCSETS) &&
 	    lx_ptm_pts_isopen(dev) == 0) {
 		/* slave side not open, assume we need to succeed */
+		DTRACE_PROBE1(lx_ptm_ioctl__override, int, cmd);
+		return (0);
+	}
+	/*
+	 * Linux also allows nearly any pts ioctl to be processed on a ptm
+	 * device, but we don't. Some of these (e.g. TIOCSPGRP) are quite
+	 * dangerous to copy across to the pts blindly, so instead of
+	 * actually addressing this, we will just pretend the ioctls have
+	 * succeeded. This enables things like "sudo" to carry on their
+	 * merry way.
+	 */
+	if (err == EINVAL && lx_ptm_is_pts_only_ioctl(cmd)) {
+		/* not supported on illumos ptm devices */
 		DTRACE_PROBE1(lx_ptm_ioctl__override, int, cmd);
 		return (0);
 	}
