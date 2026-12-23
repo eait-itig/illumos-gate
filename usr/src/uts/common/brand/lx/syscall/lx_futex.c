@@ -368,6 +368,12 @@ futex_hashout(fwaiter_t *fwp)
 }
 
 /*
+ * Loop calling cv_wait* only a limited number of times -- if we are in a
+ * false wakeup storm, we should try to get back out to userland.
+ */
+#define	FUTEX_MAX_ITER		1024
+
+/*
  * Go to sleep until somebody does a WAKE operation on this futex, we get a
  * signal, or the timeout expires.
  */
@@ -381,6 +387,7 @@ futex_wait(memid_t *memid, caddr_t addr,
 	int err, ret;
 	int32_t curval;
 	int index;
+	size_t iters = 0;
 
 	/*
 	 * The LMS_USER_LOCK micro state becomes valid if we sleep; otherwise
@@ -448,6 +455,16 @@ futex_wait(memid_t *memid, caddr_t addr,
 			/*
 			 * According to signal(7), a futex(2) call with the
 			 * FUTEX_WAIT operation is restartable.
+			 */
+			ttolxlwp(t)->br_syscall_restart = B_TRUE;
+			err = set_errno(EINTR);
+		} else if (++iters > FUTEX_MAX_ITER) {
+			/*
+			 * Treat this like a signal -- we are probably here
+			 * because this process needs to come to rest (e.g.
+			 * during a vfork or a scheduler change). Get us back
+			 * out to the border with userland and we can come
+			 * back to this syscall later.
 			 */
 			ttolxlwp(t)->br_syscall_restart = B_TRUE;
 			err = set_errno(EINTR);
